@@ -10,10 +10,10 @@ use futures::StreamExt as _;
 use tokio::time::timeout;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _, ChatBackend, ChatEvent,
-    ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRole, ChatTextBackend, ChatTool,
-    ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor, DynChatRenderer,
-    FinishReason, GenerationPromptMode, NewChatOutputProcessorOptions, ParserSelection,
-    RenderedPrompt, SamplingParams,
+    ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatRole,
+    ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
+    DynChatRenderer, FinishReason, GenerationPromptMode, NewChatOutputProcessorOptions,
+    ParserSelection, RenderedPrompt, SamplingParams,
 };
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
@@ -1599,4 +1599,71 @@ async fn chat_rejects_tool_requests_when_tool_parser_is_disabled() {
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
     chat.shutdown().await.unwrap();
+}
+
+/// A [`ChatRenderer`] whose `render` blocks the calling thread, standing in
+/// for a pathological chat template (e.g. deeply nested `{% for %}` loops)
+/// that is individually cheap to parse but expensive to evaluate.
+#[derive(Debug)]
+struct SlowRenderer {
+    sleep_for: Duration,
+}
+
+impl ChatRenderer for SlowRenderer {
+    fn render(&self, _request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
+        std::thread::sleep(self.sleep_for);
+        Ok(RenderedPrompt {
+            prompt: vllm_text::Prompt::Text("ok".to_string()),
+            effective_template_kwargs: Default::default(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SlowRenderBackend {
+    sleep_for: Duration,
+}
+
+impl ChatBackend for SlowRenderBackend {
+    fn chat_renderer(&self) -> DynChatRenderer {
+        Arc::new(SlowRenderer {
+            sleep_for: self.sleep_for,
+        })
+    }
+
+    fn new_chat_output_processor(
+        &self,
+        _request: &mut ChatRequest,
+        _options: NewChatOutputProcessorOptions<'_>,
+    ) -> vllm_chat::Result<DynChatOutputProcessor> {
+        unimplemented!("not exercised by the render-timeout test")
+    }
+}
+
+/// A caller- or model-supplied chat template can take far longer to evaluate
+/// than to parse (e.g. innocuous-looking nested loops). Rendering it must not
+/// block request preparation beyond a bounded wall-clock budget, or a single
+/// small request can occupy a request-runtime worker thread indefinitely.
+#[tokio::test]
+async fn chat_template_render_is_bounded_by_a_wall_clock_timeout() {
+    let backend = Arc::new(SlowRenderBackend {
+        sleep_for: Duration::from_secs(6),
+    });
+    let processor = ChatRequestProcessor::render_only(backend);
+
+    let start = std::time::Instant::now();
+    let error = processor
+        .prepare_for_tokenization(ChatRequest::for_test())
+        .await
+        .expect_err("rendering should time out rather than block indefinitely");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "render timeout did not bound the wall-clock time: waited {elapsed:?}"
+    );
+    assert!(
+        matches!(error, vllm_chat::Error::ChatTemplate(_)),
+        "unexpected error: {error:?}"
+    );
 }

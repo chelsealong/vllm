@@ -55,11 +55,20 @@ mod renderer;
 mod request;
 mod stream;
 
+use std::time::Duration;
+
+use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_llm::Llm;
 use vllm_text::{Prompt, TextLlm, TextRequest};
+
+/// Wall-clock budget for rendering one chat template. A caller- or
+/// model-supplied template can be `O(N^depth)` in its own loop bounds (e.g.
+/// nested `{% for %}` ranges), so a tiny template can otherwise occupy a
+/// request-runtime worker thread for tens of seconds.
+const CHAT_TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validate explicit parser override names without starting request processing.
 pub fn validate_parser_overrides(
@@ -177,7 +186,8 @@ impl ChatRequestProcessor {
     async fn prepare_text_request(&self, request: ChatRequest) -> Result<TextRequest> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
-        let rendered = self.backend.chat_renderer().render(&request)?;
+        let (request, rendered) = self.render_chat_template(request).await?;
+        let rendered = rendered?;
         let reasoning_parser_kwargs =
             request
                 .sampling_params
@@ -203,6 +213,36 @@ impl ChatRequestProcessor {
             lora_request: request.lora_request,
             arrival_time: Some(arrival_time),
         })
+    }
+
+    /// Render the chat template on a blocking-pool thread under a wall-clock
+    /// budget, so a pathological template cannot occupy a request-runtime
+    /// worker thread indefinitely. Returns the request back alongside the
+    /// render outcome so the caller regains ownership without cloning it.
+    async fn render_chat_template(
+        &self,
+        request: ChatRequest,
+    ) -> Result<(ChatRequest, Result<RenderedPrompt>)> {
+        let renderer = self.backend.chat_renderer();
+        match tokio::time::timeout(
+            CHAT_TEMPLATE_RENDER_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let rendered = renderer.render(&request);
+                (request, rendered)
+            }),
+        )
+        .await
+        {
+            Ok(join_result) => join_result.map_err(|error| {
+                Error::ChatTemplate(format!(
+                    "chat template render task failed: {}",
+                    error.to_report_string()
+                ))
+            }),
+            Err(_) => Err(Error::ChatTemplate(format!(
+                "chat template rendering exceeded the {CHAT_TEMPLATE_RENDER_TIMEOUT:?} time budget"
+            ))),
+        }
     }
 
     /// Prepare one chat request for tokenization without constructing an output processor.
