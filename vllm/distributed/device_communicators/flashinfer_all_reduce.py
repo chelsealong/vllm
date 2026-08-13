@@ -57,12 +57,21 @@ def _create_workspace(
     """Create a flashinfer allreduce workspace, returning None on failure."""
     comm_backend = TorchDistBackend(group=group)
     if backend == "mnnvl" and get_node_count() > 1:
-        local_fabric_supported = is_mnnvl_fabric_supported(
-            torch.accelerator.current_device_index()
-        )
-        if not all_ranks_support_mnnvl(
-            local_fabric_supported, world_size, comm_backend
-        ):
+        try:
+            local_fabric_supported = is_mnnvl_fabric_supported(
+                torch.accelerator.current_device_index()
+            )
+            mnnvl_supported = all_ranks_support_mnnvl(
+                local_fabric_supported, world_size, comm_backend
+            )
+        except Exception as e:
+            logger.warning_once(
+                "Failed to probe FlashInfer MNNVL fabric support: %s. "
+                "Assuming unsupported and skipping mnnvl workspace creation.",
+                e,
+            )
+            mnnvl_supported = False
+        if not mnnvl_supported:
             logger.warning_once(
                 "FlashInfer MNNVL fabric support is unavailable on this "
                 "multi-node topology (e.g. IB-only without NVSwitch fabric). "

@@ -371,6 +371,50 @@ def test_create_mnnvl_workspace_precheck_multi_node(
         create_mock.assert_not_called()
 
 
+def test_create_mnnvl_workspace_precheck_probe_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the fabric-support probe itself raises (e.g. an older NVML lacking
+    the fabric-info query), workspace creation must degrade to skipping the
+    mnnvl workspace instead of propagating the exception and crashing
+    startup."""
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
+    )
+    monkeypatch.setattr(flashinfer_all_reduce, "get_node_count", lambda: 2)
+
+    def raise_probe_error(device):
+        raise RuntimeError("NVML fabric-info query unavailable")
+
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "is_mnnvl_fabric_supported",
+        raise_probe_error,
+        raising=False,
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    create_mock = Mock()
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "flashinfer_comm",
+        Mock(create_allreduce_fusion_workspace=create_mock),
+        raising=False,
+    )
+
+    workspace = flashinfer_all_reduce._create_workspace(
+        "mnnvl",
+        world_size=16,
+        rank=0,
+        max_token_num=8,
+        hidden_dim=4,
+        dtype=torch.bfloat16,
+        group=object(),
+    )
+
+    assert workspace is None
+    create_mock.assert_not_called()
+
+
 def test_async_intermediate_tensors_lazy_wait() -> None:
     work = _DummyWork()
     post_calls = {"n": 0}
