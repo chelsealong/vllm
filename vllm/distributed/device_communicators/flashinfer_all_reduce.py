@@ -28,6 +28,8 @@ try:
     import flashinfer.comm as flashinfer_comm  # type: ignore[no-redef]
     from flashinfer.comm.mnnvl import (
         TorchDistBackend,  # type: ignore[import-not-found, no-redef]
+        all_ranks_support_mnnvl,
+        is_mnnvl_fabric_supported,
     )
 
     fi_ar_available = hasattr(flashinfer_comm, "allreduce_fusion")
@@ -54,6 +56,20 @@ def _create_workspace(
 ):
     """Create a flashinfer allreduce workspace, returning None on failure."""
     comm_backend = TorchDistBackend(group=group)
+    if backend == "mnnvl" and get_node_count() > 1:
+        local_fabric_supported = is_mnnvl_fabric_supported(
+            torch.accelerator.current_device_index()
+        )
+        if not all_ranks_support_mnnvl(
+            local_fabric_supported, world_size, comm_backend
+        ):
+            logger.warning_once(
+                "FlashInfer MNNVL fabric support is unavailable on this "
+                "multi-node topology (e.g. IB-only without NVSwitch fabric). "
+                "Skipping mnnvl workspace creation instead of waiting on the "
+                "internal handshake timeout."
+            )
+            return None
     rng_state = random.getstate()
     try:
         random.seed(int.from_bytes(os.urandom(16), byteorder="big"))

@@ -318,6 +318,59 @@ def test_cuda_communicator_checkpoints_flashinfer_workspaces(
         workspace.checkpoint_restore.assert_called_once_with(group)
 
 
+@pytest.mark.parametrize("fabric_supported", [False, True])
+def test_create_mnnvl_workspace_precheck_multi_node(
+    monkeypatch: pytest.MonkeyPatch,
+    fabric_supported: bool,
+) -> None:
+    """Multi-node mnnvl workspace creation must pre-check fabric support and
+    skip cleanly instead of invoking flashinfer's workspace creation, which
+    blocks on an internal handshake timeout on non-fabric (e.g. IB-only)
+    clusters."""
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
+    )
+    monkeypatch.setattr(flashinfer_all_reduce, "get_node_count", lambda: 2)
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "is_mnnvl_fabric_supported",
+        lambda device: fabric_supported,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "all_ranks_support_mnnvl",
+        lambda local_supported, world_size, comm_backend=None: local_supported,
+        raising=False,
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    workspace_mock = Mock(mc_ptr=1)
+    create_mock = Mock(return_value=workspace_mock)
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "flashinfer_comm",
+        Mock(create_allreduce_fusion_workspace=create_mock),
+        raising=False,
+    )
+
+    workspace = flashinfer_all_reduce._create_workspace(
+        "mnnvl",
+        world_size=16,
+        rank=0,
+        max_token_num=8,
+        hidden_dim=4,
+        dtype=torch.bfloat16,
+        group=object(),
+    )
+
+    if fabric_supported:
+        assert workspace is workspace_mock
+        create_mock.assert_called_once()
+    else:
+        assert workspace is None
+        create_mock.assert_not_called()
+
+
 def test_async_intermediate_tensors_lazy_wait() -> None:
     work = _DummyWork()
     post_calls = {"n": 0}
